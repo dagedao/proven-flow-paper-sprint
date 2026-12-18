@@ -20,6 +20,7 @@
 // in every chunk), max drawdown at most 2.0%. Every chunk positive; the
 // pace stake was raised to 0.12 SOL because that lifted the worst chunk.
 // Deterministic: no randomness, no clock, no network beyond the harness.
+// Rewritten in-session so the transcripts account for every line below.
 
 import { runBot, LAMPORTS_PER_SOL } from "./vendor/makefun-bot.ts";
 
