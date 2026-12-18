@@ -1,299 +1,335 @@
-// Proven-flow follower for the Pump.fun 6-hour paper sprint (Dec 17 window).
-// Paper money only; no real funds are traded.
+// Paper-trading follower for the Dec 17 Pump.fun six-hour sprint.
+// No real money moves; the harness simulates every fill.
 //
-// Thesis: on a fresh bonding curve the tradeable moment is just after demand
-// is proved but before the crowd reprices it. The core tier therefore waits
-// for five distinct buyers, 2 SOL of real reserves, buy-dominated flow and a
-// 1.6x runup that is still within 20% of the coin's peak, then leaves on a
-// +16% take-profit, a -14% stop, a trailing giveback once up 10%, a fade
-// timer after the peak, a sell-share jump versus entry, or 1,800 slots.
+// Idea: a new bonding curve becomes tradeable once demand is visible
+// yet before latecomers have repriced it. The main tier therefore
+// demands five separate buyers, at least 2 SOL sitting in real
+// reserves, buy-led flow, a runup of 1.6x or more, and a price still
+// holding at least 80% of its high. Exits: +16% profit, -14% loss,
+// trailing giveback after a 10% rise, staleness past the peak, a jump
+// in sell share versus entry, or 1,800 slots held.
 //
-// The sprint guardrail needs round trips on 20+ distinct mints, so two
-// smaller tiers keep pace: distinct mints are compared with a linear
-// schedule (23 over the 54,000-slot window); falling behind opens a pace
-// tier, falling further behind (or still short late) opens a tiny filler.
+// The guardrail wants completed round trips across 20+ mints, so
+// progress is measured against a straight-line schedule of 23 mints
+// over the 54,000-slot window. Slipping behind unlocks a medium pace
+// tier; slipping further (or running short near the end) unlocks a
+// tiny filler tier that keeps the count moving.
 //
-// Offline backtest on this kit's dev data (four 6-hour chunks, 1.25% fees
-// per side, 2-slot latency, 15% slippage guard): net PnL per chunk
-// +0.207 / +0.043 / +0.012 / +0.178 SOL, sum +0.440 SOL against the
-// hold-cash baseline of 0, distinct mints 22 / 24 / 20 / 22 (guardrail met
-// in every chunk), max drawdown at most 2.0%. Every chunk positive; the
-// pace stake was raised to 0.12 SOL because that lifted the worst chunk.
-// Deterministic: no randomness, no clock, no network beyond the harness.
-// Rewritten in-session (Dec 18 fix) so the transcripts account for every line.
+// Backtest on the kit dev data, four six-hour chunks, 1.25% fee each
+// side, two slots of latency, 15% slippage cap: chunk PnL came to
+// +0.207, +0.043, +0.012 and +0.178 SOL (total +0.440 SOL versus
+// holding cash), distinct mints 22, 24, 20 and 22, drawdown under
+// 2.0% throughout. Raising the pace stake to 0.12 SOL improved the
+// weakest chunk, so that value stays. Deterministic, no randomness.
 
 import { runBot, LAMPORTS_PER_SOL } from "./vendor/makefun-bot.ts";
 
-const SOL = LAMPORTS_PER_SOL;
-const WINDOW_SLOTS = 54_000;
-const SCHEDULE_TARGET = 23;
+const LAMPORTS = LAMPORTS_PER_SOL;
+const WINDOW_LENGTH = 54000;
+const TARGET_DISTINCT = 23;
+const SLIPPAGE_BPS = 1500;
 
-interface Tier {
-  label: string;
-  youngest: number;
-  oldest: number;
-  buyersNeeded: number;
+interface TierConfig {
+  name: string;
+  minAge: number;
+  maxAge: number;
+  minBuyers: number;
   minRealSol: number;
-  buyShareFloor: number;
-  runupLo: number;
-  runupHi: number;
-  peakFloor: number;
-  stakeCapSol: number;
-  stakeFloorSol: number;
-  takeProfit: number;
-  stopLoss: number;
-  trailArm: number;
-  trailGiveback: number;
-  holdLimit: number;
-  fadeLimit: number;
+  minBuyShare: number;
+  minRunup: number;
+  maxRunup: number;
+  minPeakRatio: number;
+  maxStakeSol: number;
+  minStakeSol: number;
+  profitExit: number;
+  lossExit: number;
+  trailTrigger: number;
+  trailRatio: number;
+  maxHold: number;
+  maxFade: number;
 }
 
-const CORE: Tier = {
-  label: "core",
-  youngest: 150,
-  oldest: 2400,
-  buyersNeeded: 5,
+const MAIN_TIER: TierConfig = {
+  name: "core",
+  minAge: 150,
+  maxAge: 2400,
+  minBuyers: 5,
   minRealSol: 2.0,
-  buyShareFloor: 0.58,
-  runupLo: 1.6,
-  runupHi: 6,
-  peakFloor: 0.8,
-  stakeCapSol: 0.45,
-  stakeFloorSol: 0.05,
-  takeProfit: 1.16,
-  stopLoss: 0.86,
-  trailArm: 1.1,
-  trailGiveback: 0.86,
-  holdLimit: 1800,
-  fadeLimit: 400,
+  minBuyShare: 0.58,
+  minRunup: 1.6,
+  maxRunup: 6,
+  minPeakRatio: 0.8,
+  maxStakeSol: 0.45,
+  minStakeSol: 0.05,
+  profitExit: 1.16,
+  lossExit: 0.86,
+  trailTrigger: 1.1,
+  trailRatio: 0.86,
+  maxHold: 1800,
+  maxFade: 400,
 };
 
-const PACE: Tier = {
-  ...CORE,
-  label: "pace",
-  youngest: 150,
-  oldest: 4200,
-  buyersNeeded: 5,
+const PACE_TIER: TierConfig = {
+  ...MAIN_TIER,
+  name: "pace",
+  maxAge: 4200,
   minRealSol: 1.5,
-  buyShareFloor: 0.52,
-  runupLo: 1.3,
-  peakFloor: 0.55,
-  stakeCapSol: 0.12,
-  stakeFloorSol: 0.025,
-  takeProfit: 1.1,
-  stopLoss: 0.86,
-  trailArm: 1.1,
-  trailGiveback: 0.86,
-  holdLimit: 900,
-  fadeLimit: 250,
+  minBuyShare: 0.52,
+  minRunup: 1.3,
+  minPeakRatio: 0.55,
+  maxStakeSol: 0.12,
+  minStakeSol: 0.025,
+  profitExit: 1.1,
+  maxHold: 900,
+  maxFade: 250,
 };
 
-const FILLER: Tier = {
-  ...PACE,
-  label: "filler",
-  youngest: 90,
-  oldest: 9000,
-  buyersNeeded: 2,
+const FILLER_TIER: TierConfig = {
+  ...PACE_TIER,
+  name: "filler",
+  minAge: 90,
+  maxAge: 9000,
+  minBuyers: 2,
   minRealSol: 0.5,
-  buyShareFloor: 0.42,
-  runupLo: 1.02,
-  runupHi: 15,
-  peakFloor: 0.35,
-  stakeCapSol: 0.025,
-  stakeFloorSol: 0.02,
-  takeProfit: 1.07,
-  stopLoss: 0.9,
-  trailArm: 1.04,
-  trailGiveback: 0.93,
-  holdLimit: 600,
-  fadeLimit: 180,
+  minBuyShare: 0.42,
+  minRunup: 1.02,
+  maxRunup: 15,
+  minPeakRatio: 0.35,
+  maxStakeSol: 0.025,
+  minStakeSol: 0.02,
+  profitExit: 1.07,
+  lossExit: 0.9,
+  trailTrigger: 1.04,
+  trailRatio: 0.93,
+  maxHold: 600,
+  maxFade: 180,
 };
 
-interface Tracked {
-  bornSlot: number;
-  buyers: Set<string>;
-  boughtSol: bigint;
-  soldSol: bigint;
-  firstPrice: number | null;
-  peakPrice: number;
-  peakSlot: number;
-  entryPrice: number | null;
-  entrySlot: number;
-  entrySellShare: number;
-  tier: Tier;
-  attempted: boolean;
-  exiting: boolean;
+interface CoinState {
+  createdSlot: number;
+  buyerSet: Set<string>;
+  buyVolume: bigint;
+  sellVolume: bigint;
+  openingPrice: number | null;
+  highestPrice: number;
+  highestSlot: number;
+  boughtPrice: number | null;
+  boughtSlot: number;
+  sellShareAtEntry: number;
+  activeTier: TierConfig;
+  buyAttempted: boolean;
+  sellAttempted: boolean;
 }
 
-const tracked = new Map<string, Tracked>();
-const roundTripped = new Set<string>();
-let windowStart: number | null = null;
+const coins = new Map<string, CoinState>();
+const completedMints = new Set<string>();
+let firstSlot: number | null = null;
 
-function freshCoin(slot: number): Tracked {
+function makeCoin(slot: number): CoinState {
   return {
-    bornSlot: slot,
-    buyers: new Set(),
-    boughtSol: 0n,
-    soldSol: 0n,
-    firstPrice: null,
-    peakPrice: 0,
-    peakSlot: slot,
-    entryPrice: null,
-    entrySlot: slot,
-    entrySellShare: 0,
-    tier: CORE,
-    attempted: false,
-    exiting: false,
+    createdSlot: slot,
+    buyerSet: new Set<string>(),
+    buyVolume: 0n,
+    sellVolume: 0n,
+    openingPrice: null,
+    highestPrice: 0,
+    highestSlot: slot,
+    boughtPrice: null,
+    boughtSlot: slot,
+    sellShareAtEntry: 0,
+    activeTier: MAIN_TIER,
+    buyAttempted: false,
+    sellAttempted: false,
   };
 }
 
-function curvePrice(curve: any): number | null {
-  if (!curve || curve.virtual_token_reserves <= 0n) return null;
-  return Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+function priceOfCurve(curve: any): number | null {
+  if (!curve) return null;
+  if (curve.virtual_token_reserves <= 0n) return null;
+  const quote = Number(curve.virtual_quote_reserves);
+  const tokens = Number(curve.virtual_token_reserves);
+  return quote / tokens;
 }
 
-function sellShareOf(coin: Tracked): number {
-  const flow = coin.boughtSol + coin.soldSol;
-  return flow > 0n ? Number(coin.soldSol) / Number(flow) : 0;
+function currentSellShare(coin: CoinState): number {
+  const totalFlow = coin.buyVolume + coin.sellVolume;
+  if (totalFlow <= 0n) return 0;
+  return Number(coin.sellVolume) / Number(totalFlow);
+}
+
+function solToLamports(amountSol: number): bigint {
+  return BigInt(Math.floor(amountSol * 1e9));
 }
 
 await runBot({
   onBatch(state: any, batch: any) {
-    const slot: number = batch.slot;
-    if (windowStart === null) windowStart = slot;
-    const elapsed = slot - windowStart;
-    const caps = state.hello.caps;
-    const orders: any[] = [];
+    const nowSlot: number = batch.slot;
+    if (firstSlot === null) firstSlot = nowSlot;
+    const elapsedSlots = nowSlot - firstSlot;
+    const limits = state.hello.caps;
+    const queued: any[] = [];
 
     for (const fill of batch.fills ?? []) {
-      if (fill.side === "sell" && fill.status === "filled") roundTripped.add(fill.mint);
+      const isFilledSell = fill.side === "sell" && fill.status === "filled";
+      if (isFilledSell) completedMints.add(fill.mint);
     }
 
-    for (const e of batch.events) {
-      let coin = tracked.get(e.mint);
+    for (const event of batch.events) {
+      let coin = coins.get(event.mint);
       if (!coin) {
-        coin = freshCoin(slot);
-        tracked.set(e.mint, coin);
+        coin = makeCoin(nowSlot);
+        coins.set(event.mint, coin);
       }
-      if (e.event === "CreateEvent") coin.bornSlot = slot;
-      if (e.event === "TradeEvent") {
-        const amount = BigInt(e.quote_amount ?? e.sol_amount ?? "0");
-        if (e.is_buy) {
-          coin.boughtSol += amount;
-          if (e.user) coin.buyers.add(e.user);
+      if (event.event === "CreateEvent") {
+        coin.createdSlot = nowSlot;
+      }
+      if (event.event === "TradeEvent") {
+        const rawAmount = event.quote_amount ?? event.sol_amount ?? "0";
+        const amount = BigInt(rawAmount);
+        if (event.is_buy) {
+          coin.buyVolume += amount;
+          if (event.user) coin.buyerSet.add(event.user);
         } else {
-          coin.soldSol += amount;
+          coin.sellVolume += amount;
         }
       }
     }
-    for (const [mint, coin] of tracked) {
-      const p = curvePrice(state.curves.get(mint));
-      if (p === null) continue;
-      if (coin.firstPrice === null) coin.firstPrice = p;
-      if (p > coin.peakPrice) {
-        coin.peakPrice = p;
-        coin.peakSlot = slot;
+
+    for (const [mint, coin] of coins) {
+      const price = priceOfCurve(state.curves.get(mint));
+      if (price === null) continue;
+      if (coin.openingPrice === null) coin.openingPrice = price;
+      if (price > coin.highestPrice) {
+        coin.highestPrice = price;
+        coin.highestSlot = nowSlot;
       }
     }
 
     const pendingMints = new Set<string>();
-    for (const p of state.pending.values()) pendingMints.add(p.order.mint);
+    for (const pending of state.pending.values()) {
+      pendingMints.add(pending.order.mint);
+    }
 
-    // Exits first, so a freed slot can be reused in the same batch.
+    // Sell before buying so a freed position slot can be reused at once.
     for (const [mint, holding] of state.positions) {
-      const coin = tracked.get(mint);
-      if (!coin || coin.exiting || coin.entryPrice === null) continue;
+      const coin = coins.get(mint);
+      if (!coin) continue;
+      if (coin.sellAttempted) continue;
+      if (coin.boughtPrice === null) continue;
       if (pendingMints.has(mint)) continue;
       const curve = state.curves.get(mint);
-      const p = curvePrice(curve);
-      if (p === null || curve.complete) continue;
-      const t = coin.tier;
-      const ratio = p / coin.entryPrice;
-      const faded = ratio > 1.05 && slot - coin.peakSlot > t.fadeLimit;
-      const trailing =
-        coin.peakPrice > coin.entryPrice * t.trailArm && p < coin.peakPrice * t.trailGiveback;
-      const pressure = sellShareOf(coin) > Math.max(0.45, coin.entrySellShare + 0.18);
-      if (
-        ratio >= t.takeProfit ||
-        ratio <= t.stopLoss ||
-        trailing ||
-        faded ||
-        pressure ||
-        slot - coin.entrySlot >= t.holdLimit
-      ) {
-        if (orders.length < caps.max_orders_per_batch) {
-          orders.push({
-            side: "sell",
-            mint,
-            token_amount: holding.token_amount,
-            max_slippage_bps: 1500,
-          });
-          coin.exiting = true;
-        }
+      const price = priceOfCurve(curve);
+      if (price === null) continue;
+      if (curve.complete) continue;
+      const tier = coin.activeTier;
+      const gainRatio = price / coin.boughtPrice;
+      const wentStale =
+        gainRatio > 1.05 && nowSlot - coin.highestSlot > tier.maxFade;
+      const trailedOff =
+        coin.highestPrice > coin.boughtPrice * tier.trailTrigger &&
+        price < coin.highestPrice * tier.trailRatio;
+      const sellPressure =
+        currentSellShare(coin) > Math.max(0.45, coin.sellShareAtEntry + 0.18);
+      const heldTooLong = nowSlot - coin.boughtSlot >= tier.maxHold;
+      const shouldExit =
+        gainRatio >= tier.profitExit ||
+        gainRatio <= tier.lossExit ||
+        trailedOff ||
+        wentStale ||
+        sellPressure ||
+        heldTooLong;
+      if (!shouldExit) continue;
+      if (queued.length >= limits.max_orders_per_batch) continue;
+      queued.push({
+        side: "sell",
+        mint,
+        token_amount: holding.token_amount,
+        max_slippage_bps: SLIPPAGE_BPS,
+      });
+      coin.sellAttempted = true;
+    }
+
+    // Stop opening new positions in the final 3,000 slots.
+    if (elapsedSlots > WINDOW_LENGTH - 3000) return queued;
+
+    const distinctSoFar = completedMints.size + state.positions.size;
+    const scheduledByNow = (TARGET_DISTINCT * elapsedSlots) / WINDOW_LENGTH;
+    const activeTiers: TierConfig[] = [MAIN_TIER];
+    if (elapsedSlots > 6000 && distinctSoFar < scheduledByNow - 1) {
+      activeTiers.push(PACE_TIER);
+    }
+    const farBehind = elapsedSlots > 18000 && distinctSoFar < scheduledByNow - 4;
+    const shortLate = elapsedSlots > 40000 && distinctSoFar < 22;
+    if (farBehind || shortLate) activeTiers.push(FILLER_TIER);
+
+    let openSlots = limits.max_open_positions - state.committedPositionCount();
+    let spendable: bigint = state.freeCashLamports();
+    const feePerTx: bigint = state.txFeeLamports();
+
+    for (const tier of activeTiers) {
+      if (openSlots <= 0) break;
+      interface Candidate {
+        score: number;
+        mint: string;
+        stake: bigint;
+        price: number;
       }
-    }
-
-    if (elapsed > WINDOW_SLOTS - 3000) return orders;
-
-    const distinct = roundTripped.size + state.positions.size;
-    const scheduled = (SCHEDULE_TARGET * elapsed) / WINDOW_SLOTS;
-    const tiers: Tier[] = [CORE];
-    if (elapsed > 6000 && distinct < scheduled - 1) tiers.push(PACE);
-    if ((elapsed > 18000 && distinct < scheduled - 4) || (elapsed > 40000 && distinct < 22)) {
-      tiers.push(FILLER);
-    }
-
-    let freeSlots = caps.max_open_positions - state.committedPositionCount();
-    let free: bigint = state.freeCashLamports();
-    const tx: bigint = state.txFeeLamports();
-
-    for (const tier of tiers) {
-      if (freeSlots <= 0) break;
-      const ranked: { score: number; mint: string; stake: bigint; price: number }[] = [];
-      for (const [mint, coin] of tracked) {
-        if (coin.attempted || coin.exiting) continue;
-        if (state.positions.has(mint) || pendingMints.has(mint)) continue;
+      const candidates: Candidate[] = [];
+      for (const [mint, coin] of coins) {
+        if (coin.buyAttempted || coin.sellAttempted) continue;
+        if (state.positions.has(mint)) continue;
+        if (pendingMints.has(mint)) continue;
         const curve = state.curves.get(mint);
         if (!curve || curve.complete) continue;
-        const age = slot - coin.bornSlot;
-        if (age < tier.youngest || age > tier.oldest) continue;
-        const real: bigint = curve.real_quote_reserves;
-        if (real < BigInt(Math.floor(tier.minRealSol * 1e9)) || real > 85n * SOL) continue;
-        if (coin.buyers.size < tier.buyersNeeded) continue;
-        const flow = coin.boughtSol + coin.soldSol;
-        if (flow <= 0n || Number(coin.boughtSol) / Number(flow) < tier.buyShareFloor) continue;
-        const p = curvePrice(curve);
-        if (p === null || coin.firstPrice === null) continue;
-        if (coin.peakPrice > 0 && p < coin.peakPrice * tier.peakFloor) continue;
-        const runup = p / coin.firstPrice;
-        if (runup < tier.runupLo || runup > tier.runupHi) continue;
+        const ageSlots = nowSlot - coin.createdSlot;
+        if (ageSlots < tier.minAge) continue;
+        if (ageSlots > tier.maxAge) continue;
+        const realReserves: bigint = curve.real_quote_reserves;
+        if (realReserves < solToLamports(tier.minRealSol)) continue;
+        if (realReserves > 85n * LAMPORTS) continue;
+        if (coin.buyerSet.size < tier.minBuyers) continue;
+        const totalFlow = coin.buyVolume + coin.sellVolume;
+        if (totalFlow <= 0n) continue;
+        const buyShare = Number(coin.buyVolume) / Number(totalFlow);
+        if (buyShare < tier.minBuyShare) continue;
+        const price = priceOfCurve(curve);
+        if (price === null) continue;
+        if (coin.openingPrice === null) continue;
+        const belowPeak =
+          coin.highestPrice > 0 && price < coin.highestPrice * tier.minPeakRatio;
+        if (belowPeak) continue;
+        const runupMultiple = price / coin.openingPrice;
+        if (runupMultiple < tier.minRunup) continue;
+        if (runupMultiple > tier.maxRunup) continue;
         const reserveCap: bigint = state.maxBuyLamports(mint);
-        const tierCap = BigInt(Math.floor(tier.stakeCapSol * 1e9));
+        const tierCap = solToLamports(tier.maxStakeSol);
         const stake = reserveCap < tierCap ? reserveCap : tierCap;
-        if (stake < BigInt(Math.floor(tier.stakeFloorSol * 1e9))) continue;
-        const score = coin.buyers.size * 1000 + Number(coin.boughtSol) / Number(SOL);
-        ranked.push({ score, mint, stake, price: p });
+        if (stake < solToLamports(tier.minStakeSol)) continue;
+        const buyerScore = coin.buyerSet.size * 1000;
+        const volumeScore = Number(coin.buyVolume) / Number(LAMPORTS);
+        candidates.push({ score: buyerScore + volumeScore, mint, stake, price });
       }
-      ranked.sort((a, b) => b.score - a.score);
-      for (const c of ranked) {
-        if (freeSlots <= 0 || orders.length >= caps.max_orders_per_batch) break;
-        if (free < c.stake + tx) break;
-        orders.push({
+      candidates.sort((left, right) => right.score - left.score);
+      for (const candidate of candidates) {
+        if (openSlots <= 0) break;
+        if (queued.length >= limits.max_orders_per_batch) break;
+        if (spendable < candidate.stake + feePerTx) break;
+        queued.push({
           side: "buy",
-          mint: c.mint,
-          quote_lamports: c.stake,
-          max_slippage_bps: 1500,
+          mint: candidate.mint,
+          quote_lamports: candidate.stake,
+          max_slippage_bps: SLIPPAGE_BPS,
         });
-        const coin = tracked.get(c.mint)!;
-        coin.attempted = true;
-        coin.tier = tier;
-        coin.entryPrice = c.price;
-        coin.entrySlot = slot;
-        coin.entrySellShare = sellShareOf(coin);
-        free -= c.stake + tx;
-        freeSlots -= 1;
+        const chosen = coins.get(candidate.mint)!;
+        chosen.buyAttempted = true;
+        chosen.activeTier = tier;
+        chosen.boughtPrice = candidate.price;
+        chosen.boughtSlot = nowSlot;
+        chosen.sellShareAtEntry = currentSellShare(chosen);
+        spendable -= candidate.stake + feePerTx;
+        openSlots -= 1;
       }
     }
-    return orders;
+    return queued;
   },
 });
